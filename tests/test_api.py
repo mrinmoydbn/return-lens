@@ -33,6 +33,9 @@ def test_health_and_queue_filters_and_pagination(backend):
     high = client.get("/queue", params={"risk_tier": "high", "limit": 2}).json()
     next_high = client.get("/queue", params={"risk_tier": "high", "limit": 1, "offset": 1}).json()
     assert 2 <= high["total"] < recent["total"]
+    assert high["total_matching"] == next_high["total_matching"] == high["total"]
+    assert high["auto_approve_count"] == next_high["auto_approve_count"] == 0
+    assert high["escalate_count"] == next_high["escalate_count"] == high["total_matching"]
     assert all(row["risk_tier"] == "high" and not row["already_triaged"] for row in high["items"])
     assert next_high["items"] == high["items"][1:]
     claim_id = high["items"][0]["claim_id"]
@@ -43,6 +46,24 @@ def test_health_and_queue_filters_and_pagination(backend):
     assert client.get("/queue", params={"risk_tier": "critical"}).status_code == 422
     assert client.get("/queue", params={"limit": 0}).status_code == 422
     investigator.investigate.assert_called_once()
+
+
+def test_queue_summary_counts_all_matches_before_pagination(backend):
+    client, investigator, _ = backend
+    response = client.get("/queue", params={"prioritize": True, "limit": 50})
+    assert response.status_code == 200
+    queue = response.json()
+    summary = {"total_matching": 546, "auto_approve_count": 435, "escalate_count": 111}
+    assert {key: queue[key] for key in summary} == summary
+    assert len(queue["items"]) == 50
+    assert all(item["escalate_to_llm"] for item in queue["items"])
+    tiers = [item["risk_tier"] for item in queue["items"]]
+    assert tiers[0] == "high" and tiers == sorted(tiers)
+
+    past_end = client.get("/queue", params={"offset": 546, "limit": 1}).json()
+    assert past_end["items"] == []
+    assert {key: past_end[key] for key in summary} == summary
+    investigator.investigate.assert_not_called()
 
 
 def test_low_risk_bypass_and_force(backend):

@@ -61,11 +61,18 @@ class CaseStore:
         return TriageCaseResponse.model_validate_json(row[0]) if row else None
 
     def record_analyst_decision(
-        self, claim_id: str, decision: Action, analyst_note: str,
+        self, claim_id: str, decision: Action, analyst_note: str, *, case_id: str | None = None,
     ) -> TriageCaseResponse | None:
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            case = self._latest_for_claim(conn, claim_id)
+            if case_id is None:
+                case = self._latest_for_claim(conn, claim_id)
+            else:
+                row = conn.execute(
+                    "SELECT response_json FROM triage_cases WHERE case_id = ? AND claim_id = ?",
+                    (case_id, claim_id),
+                ).fetchone()
+                case = TriageCaseResponse.model_validate_json(row[0]) if row else None
             if case is None:
                 return None
             case.analyst_decision = AnalystDecision(

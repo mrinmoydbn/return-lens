@@ -11,3 +11,5 @@ fastapi
 uvicorn
 httpx
 google-genai
+streamlit>=1.51,<2
+plotly>=6,<7

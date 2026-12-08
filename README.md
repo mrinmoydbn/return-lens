@@ -44,6 +44,31 @@ Invoke-RestMethod "$base/cases/R03457" | ConvertTo-Json -Depth 12
 - Escalated claims pass a structured claim summary, Stage 1 scores and five TreeSHAP drivers, three evidence records, and six policy rules to the investigator. The guardrail checks citation IDs, requires a physical or delivery contradiction for denials, protects VIP claims with QC-confirmed factory defects, and replaces accusatory customer messages. Text-based checks recognize affirmative warehouse findings such as the seeded QC and courier notes.
 - A missing Gemini key or failed investigation results in an auditable review hold. Gemini 3.5 Flash-Lite telemetry estimates cost at $0.30 per million input tokens and $2.50 per million output tokens, including thinking tokens. Estimates for other model IDs are zero until a rate is configured in code. [Google Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing/#gemini-3.5-flash-lite)
 
+## Run the Analyst Triage Queue
+
+After installing dependencies and running `scripts\train_and_score.py` as shown above, open two PowerShell terminals in the repository root.
+
+**Terminal 1** starts FastAPI in offline mock mode. To use live Gemini, start FastAPI with the Gemini configuration above in a fresh terminal.
+
+```powershell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+$env:INVESTIGATOR_MODE = 'mock'
+.\.venv\Scripts\python.exe -m uvicorn return_lens.api:app --app-dir src --env-file .env --host 127.0.0.1 --port 8000
+```
+
+**Terminal 2** starts Streamlit. Open [the analyst console](http://127.0.0.1:8501). The console defaults to the local API at port 8000. Set `RETURN_LENS_API_URL` in this terminal to point it at another API address.
+
+```powershell
+$env:PYTHONPATH = Join-Path $PWD 'src'
+.\.venv\Scripts\python.exe -m streamlit run src/return_lens/ui.py --server.address 127.0.0.1 --server.port 8501 --browser.gatherUsageStats false
+```
+
+- Filter by risk tier and row limit. The console requests priority ordering from `/queue?prioritize=true`, which sorts by risk tier, fraud probability, and anomaly score before applying the row limit. The KPI cards use `total_matching`, `auto_approve_count`, and `escalate_count` from the API. These counts apply to all claims matching the risk filter before pagination and reflect default routing.
+- Select a row or use a demo preset, then click **Run Triage**. **Force Stage 2 LLM Review** also investigates low-risk claims. The charts show the active escalation thresholds and the five strongest contributions to the raw model margin. Hover over a driver to inspect its raw value and exact signed contribution.
+- Review cited snippets alongside the raw ticket, warehouse and courier records. The guardrail audit displays removed citation IDs, policy overrides, and the action before and after checks. Telemetry shows the saved run's estimated cost, usage, and attempts alongside the zero-cost bypass.
+- Open a recent audited run to revisit it. **Save Analyst Decision** records the action, note, and UTC timestamp on the displayed run. The decision API accepts an optional `case_id` for this purpose and defaults to the latest run when omitted. Customer draft edits are local to the Streamlit session.
+- The Windows x64 verification uses Python 3.14.6. The UI and chart tests run through Streamlit's headless test harness and FastAPI's in-process test client with a mock investigator.
+
 ## Features and evaluation
 
 - Training covers January 2025 through April 2026, validation covers May through July 2026, and the held-out test covers August through October 2026. The novel anomaly appears only in September and October 2026.

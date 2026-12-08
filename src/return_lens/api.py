@@ -10,6 +10,7 @@ from typing import Annotated
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from pydantic import Field
 
 from .dataset import open_warehouse
 from .features import build_feature_frame
@@ -46,6 +47,9 @@ class QueueItem(StrictModel):
 class QueueResponse(StrictModel):
     items: list[QueueItem]
     total: int
+    total_matching: int = Field(ge=0)
+    auto_approve_count: int = Field(ge=0)
+    escalate_count: int = Field(ge=0)
     limit: int
     offset: int
 
@@ -57,6 +61,7 @@ class TriageRequest(StrictModel):
 class DecisionRequest(StrictModel):
     decision: Action
     analyst_note: str
+    case_id: str | None = None
 
 
 def get_pipeline(request: Request) -> ReturnTriagePipeline:
@@ -138,11 +143,15 @@ def create_app(pipeline: ReturnTriagePipeline | None = None) -> FastAPI:
     @app.get("/queue")
     def queue(
         triage: Pipeline, risk_tier: RiskTier | None = None, limit: Limit = 50, offset: Offset = 0,
+        prioritize: bool = False,
     ) -> QueueResponse:
         frame = build_feature_frame(triage.db_path)
         recent = frame.loc[frame["claim_timestamp"] >= TEST_START].iloc[::-1]
         if recent.empty:
-            return QueueResponse(items=[], total=0, limit=limit, offset=offset)
+            return QueueResponse(
+                items=[], total=0, total_matching=0, auto_approve_count=0, escalate_count=0,
+                limit=limit, offset=offset,
+            )
         scored = recent[["claim_id", "claim_timestamp"]].join(triage.scorer.predict_scores(recent))
         triaged_ids = triage.case_store.triaged_claim_ids()
         items = []
@@ -155,7 +164,18 @@ def create_app(pipeline: ReturnTriagePipeline | None = None) -> FastAPI:
                     risk_tier=tier, escalate_to_llm=row.escalate_to_llm,
                     already_triaged=row.claim_id in triaged_ids,
                 ))
-        return QueueResponse(items=items[offset:offset + limit], total=len(items), limit=limit, offset=offset)
+        if prioritize:
+            priority = {"high": 0, "medium": 1, "low": 2}
+            items.sort(key=lambda item: (
+                priority[item.risk_tier], -item.fraud_probability, -item.anomaly_score,
+            ))
+        total_matching = len(items)
+        escalate_count = sum(item.escalate_to_llm for item in items)
+        return QueueResponse(
+            items=items[offset:offset + limit], total=total_matching, total_matching=total_matching,
+            auto_approve_count=total_matching - escalate_count, escalate_count=escalate_count,
+            limit=limit, offset=offset,
+        )
 
     @app.post("/triage/{claim_id}")
     def triage_claim(
@@ -179,7 +199,7 @@ def create_app(pipeline: ReturnTriagePipeline | None = None) -> FastAPI:
 
     @app.post("/cases/{claim_id}/decision")
     def record_decision(claim_id: str, body: DecisionRequest, store: Store) -> TriageCaseResponse:
-        case = store.record_analyst_decision(claim_id, body.decision, body.analyst_note)
+        case = store.record_analyst_decision(claim_id, body.decision, body.analyst_note, case_id=body.case_id)
         if case is None:
             raise HTTPException(404, "Case not found.")
         return case
