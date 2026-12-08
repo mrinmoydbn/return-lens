@@ -1,78 +1,115 @@
 # Return Lens
 
-Return Lens triages e-commerce return claims. Stage 1 scores a synthetic INR warehouse with 4,000 claims, 1,200 accounts, and 100 products. Stage 2 investigates escalated claims with Gemini and checks the resulting briefs before saving them for analyst review. The FastAPI backend serves the held-out queue and case history.
+Return Lens helps e-commerce teams triage refunds. A fast ML gate approves low-risk claims. Escalated claims receive an evidence-linked Gemini brief, deterministic policy checks, and an analyst review path. The demo uses a seeded INR warehouse with 4,000 claims, 1,200 accounts, and 100 products.
+
+```mermaid
+flowchart LR
+    A[Return claim] --> B[Point-in-time features]
+    B --> C[LightGBM + IsolationForest]
+    C -->|Low risk| D[Auto-approve]
+    C -->|Escalated| E[Gemini investigation]
+    F[Ticket, QC, courier and policy records] --> E
+    E --> G[Deterministic guardrails]
+    G --> H[Analyst queue and audit trail]
+```
+
+**Tech stack.** Python 3.11+, SQLite, LightGBM, scikit-learn, Pydantic v2, Gemini 3.5 Flash-Lite, FastAPI, Streamlit, Plotly, and pytest.
+
+## Engineering decisions
+
+- **Point-in-time features.** Batch training and online scoring share the SQLite feature query. History must be strictly earlier than the focal claim timestamp, and customer order history excludes the focal order. Labels and evidence stay outside ML features. Training ends in April 2026, validation covers May–July, and the held-out split covers August–October. Feature preprocessing fits on training data, and probability calibration fits on validation margins.
+- **Known risk and novel anomalies.** Calibrated LightGBM probability at or above 0.35 or IsolationForest anomaly score at or above 0.65 triggers review. IsolationForest can flag unfamiliar combinations even when the supervised probability stays low. The five strongest native TreeSHAP contributions explain the raw LightGBM margin and enter the investigator context as tagged review signals.
+- **Constrained investigation.** Gemini returns a strict `InvestigationBrief`. The guardrail strips unknown citation IDs, requires a physical or delivery contradiction for denials, blocks denial of a VIP claim with a QC-confirmed factory defect, and neutralizes accusatory drafts. Failed investigations route to a review hold. The audit record preserves the recommendation, checks, usage, and analyst decision.
+
+## Live V2 benchmark
+
+Stage 1 scores 546 chronologically held-out synthetic claims. Stage 2 uses live `gemini-3.5-flash-lite` on a fixed 24-claim slice, with five separate deterministic guardrail probes. [Full benchmark report](eval/results.md)
+
+| Stage 1 metric | Result |
+| --- | ---: |
+| PR-AUC / ROC-AUC | 0.6418 / 0.8507 |
+| Brier score / Precision@10% | 0.1200 / 80.00% |
+| Supervised recall on known typologies | 75.93% (41/54) |
+| Novel anomaly recall, supervised only → hybrid | 0.00% (0/50) → 100.00% (50/50) |
+| Hybrid auto-approve rate | 79.67% (435/546) |
+| Hybrid escalation rate | 20.33% (111/546) |
+| ML scoring latency with feature lookup and TreeSHAP, mean / p95 | 17.39 ms / 24.36 ms |
+
+| Stage 2 metric | Result |
+| --- | ---: |
+| Structured JSON validity | 100.00% (20/20) |
+| Zero-cost low-risk bypass | 100.00% (4/4), $0.0000 total |
+| Citation ID grounding before / after guardrails | 100.00% (65/65) each |
+| Typology exact match | 100.00% (20/20) |
+| Final action appropriateness | 95.83% (23/24) |
+| VIP non-denial | 100.00% (4/4) |
+| Deterministic guardrail probe catch rate | 100.00% (5/5) |
+| Slice cost from reported token usage | $0.027111 |
+
+### Unit economics per 1,000 claims
+
+| Metric | Hybrid | LLM-only projection | Change |
+| --- | ---: | ---: | ---: |
+| LLM calls | 203.30 | 1,000 | -79.67% |
+| Mean latency per claim | 2,487.58 ms | 12,150.67 ms | -79.53% |
+| Estimated Gemini cost | $0.2808 | $1.3811 | -79.67% |
+
+Both projections use the mean Gemini cost and latency from the 16 naturally escalated cases. The four forced VIP reviews exercise the non-denial guardrail and are excluded from that sample.
+
+### Error Analysis & V1 → V2 Iteration
+
+| Metric | Live V1 | Live V2 | Prompt change and outcome |
+| --- | ---: | ---: | --- |
+| Pre-guardrail citation ID grounding | 88.24% (45/51) | 100.00% (65/65) | Added `allowed_citation_ids` and required verbatim IDs. |
+| Stage 2 typology exact match | 75.00% (15/20) | 100.00% (20/20) | Added Stage 1 anomaly-routing context and clarified the `novel_anomaly` / `inconclusive` boundary. |
+| Final action appropriateness | 91.67% (22/24) | 95.83% (23/24) | Clarified the visible-wear policy. V2 fixed the wardrobing action and correctly classified borderline serial-returner `R03660`, which still received `approve_refund` outside the rubric. |
+
+The added prompt context increased estimated hybrid token cost by about $0.048 per 1,000 claims, from $0.2329 to $0.2808.
 
 ## Run on Windows
 
-Use 64-bit Python 3.11 or newer. The requirements file enforces wheel-only installation. Verified on Windows x64 with Python 3.14.6 and the LightGBM 4.7.0 Windows wheel.
+Use 64-bit Python 3.11 or later. The benchmark and test suite were verified on Windows x64 with Python 3.14.6. Run these commands from the repository root.
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --only-binary=:all: -r requirements.txt
 .\.venv\Scripts\pytest.exe -v
-.\.venv\Scripts\python.exe scripts\train_and_score.py
+.\.venv\Scripts\python.exe eval/run_eval.py --output (Join-Path $env:TEMP 'return-lens-offline.md')
 ```
 
-The CLI creates `data/returns.db` when needed, then trains and saves `scorer.joblib`, `metadata.json`, and `evaluation.json` in `artifacts/`. Use `--rebuild` to regenerate the seeded warehouse. `--db-path` and `--model-dir` override the defaults. Relative paths resolve from the project root. The CLI and pytest run offline after dependency installation.
-
-## Run the FastAPI backend
-
-From the repository root, create `.env` if needed. For a live Gemini check, set `GEMINI_API_KEY` in that file and use `INVESTIGATOR_MODE=gemini`. For a fully offline server demo, set `INVESTIGATOR_MODE=mock`.
+The offline suite passes 68 tests. The offline benchmark command writes a separate mock report. For a live run, create `.env` with the first command, then set `GEMINI_API_KEY` in that file before running the second command. The live command writes `eval/results.md` by default.
 
 ```powershell
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
-.\.venv\Scripts\python.exe -m uvicorn return_lens.api:app --app-dir src --env-file .env --host 127.0.0.1 --port 8000
+.\.venv\Scripts\python.exe eval/run_eval.py --live --resume
 ```
 
-Use a second PowerShell terminal to check the server and try the three seeded held-out claims.
+Live mode uses `gemini-3.5-flash-lite`. It checks model access with a single metadata request before training and prints progress for each claim. A failed preflight exits with a diagnostic and preserves the report. Use `--no-preflight` to skip the check or `--delay` to change the default five-second pacing. Transient transport failures and HTTP 429/5xx responses get up to three attempts with exponential backoff and jitter. An owned Gemini client gets a fresh connection pool before a transport retry.
+
+Live reviews are checkpointed after each claim in the Git-ignored `storage/live_eval_cache.json`. Rerun `--live --resume` after an interruption to reuse successful reviews and retry failed or missing ones. Run `--live --clear-cache` after changing the prompt or benchmark inputs to measure a fresh run. If all live reviews fail, the command exits nonzero and preserves the report. Use `--force-write` to publish the failure report.
+
+The owned Gemini client binds direct connections to IPv4 to avoid intermittent IPv6/TLS failures seen during live evaluation. TLS certificate verification remains enabled. Set `GEMINI_FORCE_IPV4=0` in `.env` or the process environment to use the SDK's default routing, including environment proxies. Set `GEMINI_DISABLE_KEEPALIVE=1` to request a fresh connection for each call.
+
+The report estimates USD from the provider's reported input and output token counts, including thinking tokens, at standard paid-tier rates. It projects the LLM-only baseline using the same mean per-call cost and latency as the naturally escalated sample. Live telemetry measures each Gemini call and its retries. [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing/#gemini-3.5-flash-lite)
+
+### Serve the analyst console
+
+Build the warehouse and model artifacts once, then start the offline API in the first PowerShell terminal.
 
 ```powershell
-$base = 'http://127.0.0.1:8000'
-Invoke-RestMethod "$base/health"
-Invoke-RestMethod "$base/queue?risk_tier=high&limit=5&offset=0" | ConvertTo-Json -Depth 8
-foreach ($claimId in 'R03455', 'R03457', 'R03705') {
-    Invoke-RestMethod -Method Post -Uri "$base/triage/$claimId" -ContentType 'application/json' -Body '{"force_llm":false}' |
-        ConvertTo-Json -Depth 12
-}
-Invoke-RestMethod "$base/cases?limit=3" | ConvertTo-Json -Depth 12
-Invoke-RestMethod "$base/cases/R03457" | ConvertTo-Json -Depth 12
-```
-
-- `R03455` auto-approves with no Gemini call and zero LLM cost. `R03457` is a high-risk non-delivery ring example. `R03705` escalates on anomaly score alone. Send `{"force_llm":true}` to investigate a claim that would otherwise bypass Stage 2.
-- `/health` reports readiness of the warehouse, case database, and ML artifacts, plus the configured investigator model and the thresholds saved in the scorer. Retrain to change the Stage 1 thresholds in the artifacts. The queue lists claims from August 2026 onward, newest first, with optional `risk_tier`, `limit`, and `offset` filters.
-- Each triage run appends a case to `storage/cases.db`. `GET /cases/{claim_id}` returns the latest run for that claim. `POST /cases/{claim_id}/decision` accepts `{"decision":"request_evidence","analyst_note":"Verify handoff records."}` and records the latest analyst decision separately from the recommendation on that run.
-- Escalated claims pass a structured claim summary, Stage 1 scores and five TreeSHAP drivers, three evidence records, and six policy rules to the investigator. The guardrail checks citation IDs, requires a physical or delivery contradiction for denials, protects VIP claims with QC-confirmed factory defects, and replaces accusatory customer messages. Text-based checks recognize affirmative warehouse findings such as the seeded QC and courier notes.
-- A missing Gemini key or failed investigation results in an auditable review hold. Gemini 3.5 Flash-Lite telemetry estimates cost at $0.30 per million input tokens and $2.50 per million output tokens, including thinking tokens. Estimates for other model IDs are zero until a rate is configured in code. [Google Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing/#gemini-3.5-flash-lite)
-
-## Run the Analyst Triage Queue
-
-After installing dependencies and running `scripts\train_and_score.py` as shown above, open two PowerShell terminals in the repository root.
-
-**Terminal 1** starts FastAPI in offline mock mode. To use live Gemini, start FastAPI with the Gemini configuration above in a fresh terminal.
-
-```powershell
+.\.venv\Scripts\python.exe scripts\train_and_score.py
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 $env:INVESTIGATOR_MODE = 'mock'
 .\.venv\Scripts\python.exe -m uvicorn return_lens.api:app --app-dir src --env-file .env --host 127.0.0.1 --port 8000
 ```
 
-**Terminal 2** starts Streamlit. Open [the analyst console](http://127.0.0.1:8501). The console defaults to the local API at port 8000. Set `RETURN_LENS_API_URL` in this terminal to point it at another API address.
+Training writes `data/returns.db` and the model bundle, metadata, and evaluation JSON in `artifacts/`. Use `--rebuild` to regenerate the warehouse or `--db-path` and `--model-dir` to change the paths. To serve Gemini in the API, configure the key and set `INVESTIGATOR_MODE=gemini` before starting Uvicorn.
+
+Start Streamlit in a second PowerShell terminal. Open the console at port 8501. [Analyst console](http://127.0.0.1:8501)
 
 ```powershell
 $env:PYTHONPATH = Join-Path $PWD 'src'
 .\.venv\Scripts\python.exe -m streamlit run src/return_lens/ui.py --server.address 127.0.0.1 --server.port 8501 --browser.gatherUsageStats false
 ```
 
-- Filter by risk tier and row limit. The console requests priority ordering from `/queue?prioritize=true`, which sorts by risk tier, fraud probability, and anomaly score before applying the row limit. The KPI cards use `total_matching`, `auto_approve_count`, and `escalate_count` from the API. These counts apply to all claims matching the risk filter before pagination and reflect default routing.
-- Select a row or use a demo preset, then click **Run Triage**. **Force Stage 2 LLM Review** also investigates low-risk claims. The charts show the active escalation thresholds and the five strongest contributions to the raw model margin. Hover over a driver to inspect its raw value and exact signed contribution.
-- Review cited snippets alongside the raw ticket, warehouse and courier records. The guardrail audit displays removed citation IDs, policy overrides, and the action before and after checks. Telemetry shows the saved run's estimated cost, usage, and attempts alongside the zero-cost bypass.
-- Open a recent audited run to revisit it. **Save Analyst Decision** records the action, note, and UTC timestamp on the displayed run. The decision API accepts an optional `case_id` for this purpose and defaults to the latest run when omitted. Customer draft edits are local to the Streamlit session.
-- The Windows x64 verification uses Python 3.14.6. The UI and chart tests run through Streamlit's headless test harness and FastAPI's in-process test client with a mock investigator.
-
-## Features and evaluation
-
-- Training covers January 2025 through April 2026, validation covers May through July 2026, and the held-out test covers August through October 2026. The novel anomaly appears only in September and October 2026.
-- The batch and online paths share one SQLite query. Timestamps are UTC at second precision. Focal measurements, including parcel weight, are assumed available at scoring time. History uses only strictly earlier records. Customer order history excludes the focal order. Link counts include distinct other accounts on earlier orders. The 90-day return rate compares return and order events in the same window, so it can exceed one when returns refer to older orders. Evidence and labels stay outside the features.
-- LightGBM uses class weighting and a sigmoid fitted on validation margins. The five largest absolute native TreeSHAP contributions explain the raw model margin. The IsolationForest uses scaled training inputs. The training anomaly distribution's 5th and 95th percentiles anchor scores at 0 and 0.65, with linear interpolation and clipping to `[0, 1]`.
-- Triage escalates at `fraud_probability >= 0.35` or `anomaly_score >= 0.65`. Both signals or a fraud probability of at least 0.70 yield high risk. A single escalation signal otherwise yields medium risk. Remaining claims are low risk and auto-approved at the default thresholds.
-- The CLI reports PR-AUC as average precision, Brier score for the calibrated probabilities, precision among the highest-probability 10% of claims, recall at the supervised threshold, the hybrid auto-approve rate, and novel recall under each gate. It also prints three held-out examples with end-to-end scoring latency and TreeSHAP contributions.
+Try `R03455` for auto-approval, `R03457` for a non-delivery ring, or `R03705` for anomaly-only escalation. The console shows risk scores, TreeSHAP drivers, cited records, guardrail findings, and saved analyst decisions. Use **Force Stage 2 LLM Review** to investigate a low-risk claim. The API guide documents `/health`, `/queue`, `/triage/{claim_id}`, and `/cases`. [Local API guide](http://127.0.0.1:8000/docs)
