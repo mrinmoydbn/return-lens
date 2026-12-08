@@ -1,6 +1,6 @@
 # Return Lens
 
-Milestone 1 builds an offline triage scorer for e-commerce return claims. It generates a synthetic INR warehouse with 4,000 claims, 1,200 accounts, 100 products, and linked customer, QC and courier evidence. The scorer marks claims for potential Stage 2 investigation.
+Return Lens triages e-commerce return claims. Stage 1 scores a synthetic INR warehouse with 4,000 claims, 1,200 accounts, and 100 products. Stage 2 investigates escalated claims with Gemini and checks the resulting briefs before saving them for analyst review. The FastAPI backend serves the held-out queue and case history.
 
 ## Run on Windows
 
@@ -8,12 +8,41 @@ Use 64-bit Python 3.11 or newer. The requirements file enforces wheel-only insta
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install --only-binary=:all: -r requirements.txt
 .\.venv\Scripts\pytest.exe -v
 .\.venv\Scripts\python.exe scripts\train_and_score.py
 ```
 
-The CLI creates `data/returns.db` when needed, then trains and saves `scorer.joblib`, `metadata.json`, and `evaluation.json` in `artifacts/`. Use `--rebuild` to regenerate the seeded warehouse. `--db-path` and `--model-dir` override the defaults. Relative paths resolve from the project root. An optional root `.env` can set paths and escalation thresholds using `.env.example`. The GEMINI entries are reserved for a later milestone. Tests and the CLI run offline after dependency installation.
+The CLI creates `data/returns.db` when needed, then trains and saves `scorer.joblib`, `metadata.json`, and `evaluation.json` in `artifacts/`. Use `--rebuild` to regenerate the seeded warehouse. `--db-path` and `--model-dir` override the defaults. Relative paths resolve from the project root. The CLI and pytest run offline after dependency installation.
+
+## Run the FastAPI backend
+
+From the repository root, create `.env` if needed. For a live Gemini check, set `GEMINI_API_KEY` in that file and use `INVESTIGATOR_MODE=gemini`. For a fully offline server demo, set `INVESTIGATOR_MODE=mock`.
+
+```powershell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+.\.venv\Scripts\python.exe -m uvicorn return_lens.api:app --app-dir src --env-file .env --host 127.0.0.1 --port 8000
+```
+
+Use a second PowerShell terminal to check the server and try the three seeded held-out claims.
+
+```powershell
+$base = 'http://127.0.0.1:8000'
+Invoke-RestMethod "$base/health"
+Invoke-RestMethod "$base/queue?risk_tier=high&limit=5&offset=0" | ConvertTo-Json -Depth 8
+foreach ($claimId in 'R03455', 'R03457', 'R03705') {
+    Invoke-RestMethod -Method Post -Uri "$base/triage/$claimId" -ContentType 'application/json' -Body '{"force_llm":false}' |
+        ConvertTo-Json -Depth 12
+}
+Invoke-RestMethod "$base/cases?limit=3" | ConvertTo-Json -Depth 12
+Invoke-RestMethod "$base/cases/R03457" | ConvertTo-Json -Depth 12
+```
+
+- `R03455` auto-approves with no Gemini call and zero LLM cost. `R03457` is a high-risk non-delivery ring example. `R03705` escalates on anomaly score alone. Send `{"force_llm":true}` to investigate a claim that would otherwise bypass Stage 2.
+- `/health` reports readiness of the warehouse, case database, and ML artifacts, plus the configured investigator model and the thresholds saved in the scorer. Retrain to change the Stage 1 thresholds in the artifacts. The queue lists claims from August 2026 onward, newest first, with optional `risk_tier`, `limit`, and `offset` filters.
+- Each triage run appends a case to `storage/cases.db`. `GET /cases/{claim_id}` returns the latest run for that claim. `POST /cases/{claim_id}/decision` accepts `{"decision":"request_evidence","analyst_note":"Verify handoff records."}` and records the latest analyst decision separately from the recommendation on that run.
+- Escalated claims pass a structured claim summary, Stage 1 scores and five TreeSHAP drivers, three evidence records, and six policy rules to the investigator. The guardrail checks citation IDs, requires a physical or delivery contradiction for denials, protects VIP claims with QC-confirmed factory defects, and replaces accusatory customer messages. Text-based checks recognize affirmative warehouse findings such as the seeded QC and courier notes.
+- A missing Gemini key or failed investigation results in an auditable review hold. Gemini 3.5 Flash-Lite telemetry estimates cost at $0.30 per million input tokens and $2.50 per million output tokens, including thinking tokens. Estimates for other model IDs are zero until a rate is configured in code. [Google Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing/#gemini-3.5-flash-lite)
 
 ## Features and evaluation
 

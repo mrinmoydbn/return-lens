@@ -20,7 +20,7 @@ from sklearn.preprocessing import StandardScaler
 
 from .dataset import NOVEL_TYPOLOGY
 from .features import FEATURE_COLUMNS, _query_features, extract_claim_features
-from .schemas import FeatureContribution, MLScoreResult, ModelEvaluationReport
+from .schemas import FeatureContribution, MLScoreResult, ModelEvaluationReport, RiskTier
 
 VAL_START = pd.Timestamp("2026-05-01")
 TEST_START = pd.Timestamp("2026-08-01")
@@ -43,6 +43,13 @@ class TriageScorer:
     escalation_prob_threshold: float
     anomaly_threshold: float
     seed: int
+
+    def risk_tier(self, probability: float, anomaly: float) -> RiskTier:
+        probability_trigger = probability >= self.escalation_prob_threshold
+        anomaly_trigger = anomaly >= self.anomaly_threshold
+        if probability >= 0.70 or (probability_trigger and anomaly_trigger):
+            return "high"
+        return "medium" if probability_trigger or anomaly_trigger else "low"
 
     def predict_scores(self, frame: pd.DataFrame) -> pd.DataFrame:
         """Compute calibrated probabilities and normalized anomaly scores in batch."""
@@ -78,11 +85,6 @@ class TriageScorer:
             reasons.append("fraud_probability_threshold")
         if anomaly_trigger:
             reasons.append("anomaly_score_threshold")
-        if probability >= 0.70 or (probability_trigger and anomaly_trigger):
-            tier = "high"
-        else:
-            tier = "medium" if reasons else "low"
-
         values = frame.to_numpy(dtype=float)
         contributions = self.classifier.booster_.predict(values, pred_contrib=True, num_threads=1)
         # The final column is the model's baseline margin, not a feature.
@@ -98,7 +100,8 @@ class TriageScorer:
         ]
         return MLScoreResult(
             claim_id=claim_id, fraud_probability=probability, anomaly_score=anomaly,
-            risk_tier=tier, escalate_to_llm=bool(reasons), escalation_reasons=reasons,
+            risk_tier=self.risk_tier(probability, anomaly),
+            escalate_to_llm=bool(reasons), escalation_reasons=reasons,
             top_drivers=drivers, scoring_ms=(perf_counter() - start) * 1000,
         )
 

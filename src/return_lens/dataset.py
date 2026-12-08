@@ -5,11 +5,11 @@ import random
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from .schemas import ClaimEvidenceBundle, ReturnClaimRecord
+from .schemas import ClaimEvidenceBundle, PolicyRule, ReturnClaimRecord
 
 KNOWN_TYPOLOGIES = (
     "wardrobing",
@@ -330,3 +330,55 @@ def generate_database(db_path: Path, seed: int = 42) -> Path:
     finally:
         staging.unlink(missing_ok=True)
     return db_path
+
+
+def open_warehouse(db_path: Path) -> sqlite3.Connection:
+    """Open the existing warehouse in read-only mode."""
+    conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def read_claim_context(
+    db_path: Path, claim_id: str, *, include_policies: bool = False,
+) -> tuple[ReturnClaimRecord, ClaimEvidenceBundle, list[PolicyRule]]:
+    """Read observable claim fields and evidence from a single warehouse snapshot."""
+    with closing(open_warehouse(db_path)) as conn, conn:
+        conn.execute("BEGIN")
+        claim_row = conn.execute("""
+            SELECT r.claim_id, o.order_id, o.customer_id, o.product_id, o.category,
+                   r.claim_timestamp, o.order_timestamp, o.delivery_timestamp,
+                   o.order_value_inr, r.refund_requested_inr, o.outbound_weight_g,
+                   r.returned_weight_g, r.return_reason, o.device_id,
+                   o.shipping_address_hash, o.payment_method, c.is_vip
+            FROM return_claims AS r
+            JOIN orders AS o USING (order_id) JOIN customers AS c USING (customer_id)
+            WHERE r.claim_id = ?
+        """, (claim_id,)).fetchone()
+        if claim_row is None:
+            raise KeyError(f"Unknown claim ID: {claim_id}")
+        evidence_row = conn.execute("""
+            SELECT claim_id, customer_ticket_id, customer_ticket_text, qc_note_id,
+                   qc_note_text, courier_event_id, courier_note_text
+            FROM claim_evidence WHERE claim_id = ?
+        """, (claim_id,)).fetchone()
+        if evidence_row is None:
+            raise ValueError(f"Evidence bundle missing for claim {claim_id}")
+        policies = []
+        if include_policies:
+            policies = [
+                PolicyRule.model_validate(dict(row))
+                for row in conn.execute("""
+                    SELECT policy_id, category, return_reason, window_days, review_action, guidance
+                    FROM policy_rules ORDER BY policy_id
+                """)
+            ]
+    claim_fields = dict(claim_row)
+    for field in ("claim_timestamp", "order_timestamp", "delivery_timestamp"):
+        claim_fields[field] = datetime.fromisoformat(claim_fields[field]).replace(tzinfo=UTC)
+    claim_fields["is_vip"] = bool(claim_fields["is_vip"])
+    return (
+        ReturnClaimRecord.model_validate(claim_fields),
+        ClaimEvidenceBundle.model_validate(dict(evidence_row)),
+        policies,
+    )
