@@ -1,0 +1,9 @@
+--only-binary=:all:
+numpy
+pandas
+scikit-learn
+lightgbm
+pydantic>=2,<3
+python-dotenv
+pytest
+joblib

@@ -1,0 +1,9 @@
+.venv/
+.env
+data/*.db
+data/*.db-*
+artifacts/
+storage/
+__pycache__/
+.pytest_cache/
+INTERVIEW_NOTES.md
