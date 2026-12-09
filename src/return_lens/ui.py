@@ -8,6 +8,13 @@ import httpx
 import streamlit as st
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
+import sys
+from pathlib import Path
+
+_SRC_DIR = str(Path(__file__).resolve().parents[1])
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
 from return_lens.api import HealthResponse, QueueResponse
 from return_lens.charts import build_risk_overview_chart, build_shap_driver_chart
 from return_lens.investigator import tagged_evidence
