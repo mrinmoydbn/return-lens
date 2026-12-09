@@ -142,6 +142,8 @@ def test_ui_runs_triage_reopens_exact_audit_and_saves_decision(monkeypatch, ware
 
 
 def test_ui_shows_startup_command_on_connection_error(monkeypatch):
+    monkeypatch.setenv("RETURN_LENS_API_URL", "http://external-api.test:8000")
+
     def unreachable(request):
         raise httpx.ConnectError("Connection refused", request=request)
 

@@ -113,3 +113,11 @@ $env:PYTHONPATH = Join-Path $PWD 'src'
 ```
 
 Try `R03455` for auto-approval, `R03457` for a non-delivery ring, or `R03705` for anomaly-only escalation. The console shows risk scores, TreeSHAP drivers, cited records, guardrail findings, and saved analyst decisions. Use **Force Stage 2 LLM Review** to investigate a low-risk claim. The API guide documents `/health`, `/queue`, `/triage/{claim_id}`, and `/cases`. [Local API guide](http://127.0.0.1:8000/docs)
+
+### Deploy on Streamlit Community Cloud
+
+Select `src/return_lens/ui.py` as the main file. The root `packages.txt` installs the Linux OpenMP runtime used by LightGBM.
+
+On first launch, the console generates the synthetic warehouse and trains Stage 1 if needed, then starts the embedded API on port 8000. The demo defaults to the offline mock investigator when no `GEMINI_API_KEY` or investigator mode is configured. Keep `.env`, the warehouse, trained artifacts, and case storage out of Git. The app can rebuild its demo data and models after a fresh deployment, and audit history is tied to the instance's local storage.
+
+The same Streamlit command works on Windows with the embedded API. The console uses an API already responding on port 8000, including the separate Uvicorn process above. Set `RETURN_LENS_API_URL` in the environment before launch to use a different API.

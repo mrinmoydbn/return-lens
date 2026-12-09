@@ -1,11 +1,16 @@
 """Streamlit analyst console backed by the Return Lens HTTP API."""
 
 import os
+import threading
+import time
+from pickle import UnpicklingError
 from typing import TypeVar, get_args
 from urllib.parse import quote
 
 import httpx
 import streamlit as st
+import uvicorn
+from dotenv import load_dotenv
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 import sys
@@ -15,10 +20,18 @@ _SRC_DIR = str(Path(__file__).resolve().parents[1])
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
-from return_lens.api import HealthResponse, QueueResponse
+from return_lens.api import ROOT, HealthResponse, QueueResponse, create_app
 from return_lens.charts import build_risk_overview_chart, build_shap_driver_chart
+from return_lens.dataset import generate_database
 from return_lens.investigator import tagged_evidence
 from return_lens.schemas import Action, TriageCaseResponse
+from return_lens.scorer import (
+    DEFAULT_ANOMALY_THRESHOLD,
+    DEFAULT_PROB_THRESHOLD,
+    load_scorer,
+    save_artifacts,
+    train_scorer,
+)
 
 API_URL = "http://127.0.0.1:8000"
 START_BACKEND = r".\.venv\Scripts\python.exe -m uvicorn return_lens.api:app --app-dir src --env-file .env --host 127.0.0.1 --port 8000"
@@ -30,6 +43,61 @@ PRESETS = {
 ACTIONS = get_args(Action)
 RECENT_CASES = TypeAdapter(list[TriageCaseResponse])
 Model = TypeVar("Model", bound=BaseModel)
+
+
+def _backend_reachable(client: httpx.Client, timeout: float = 1.0) -> bool:
+    try:
+        # A 503 still means an API owns the port. The workspace shows its readiness report.
+        client.get("/health", timeout=timeout)
+    except httpx.RequestError:
+        return False
+    return True
+
+
+@st.cache_resource(show_spinner="Bootstrapping demo warehouse and Stage 1 models...")
+def _ensure_embedded_backend(api_url: str) -> bool:
+    with httpx.Client(base_url=api_url, timeout=1.0) as client:
+        if _backend_reachable(client):
+            return True
+        if api_url != API_URL:
+            return False
+
+        load_dotenv(ROOT / ".env")
+        if not os.getenv("GEMINI_API_KEY"):
+            os.environ.setdefault("INVESTIGATOR_MODE", "mock")
+
+        db_path = ROOT / os.getenv("DATABASE_PATH", "data/returns.db")
+        model_dir = ROOT / os.getenv("MODEL_DIR", "artifacts")
+        case_store_path = ROOT / os.getenv("CASE_STORE_PATH", "storage/cases.db")
+        for directory in (db_path.parent, model_dir, case_store_path.parent):
+            directory.mkdir(parents=True, exist_ok=True)
+
+        if not db_path.exists():
+            generate_database(db_path)
+        try:
+            load_scorer(model_dir)
+        except (
+            OSError, ValueError, TypeError, EOFError, ImportError, UnpicklingError,
+            AttributeError, IndexError, KeyError,
+        ):
+            scorer, report = train_scorer(
+                db_path,
+                escalation_prob_threshold=float(os.getenv("ESCALATION_PROB_THRESHOLD", DEFAULT_PROB_THRESHOLD)),
+                anomaly_threshold=float(os.getenv("ANOMALY_THRESHOLD", DEFAULT_ANOMALY_THRESHOLD)),
+            )
+            save_artifacts(model_dir, scorer, report)
+
+        config = uvicorn.Config(create_app(), host="127.0.0.1", port=8000, log_level="warning")
+        server = uvicorn.Server(config)
+        server.install_signal_handlers = lambda: None
+        threading.Thread(target=server.run, name="return-lens-api", daemon=True).start()
+
+        deadline = time.monotonic() + 30.0
+        while (remaining := deadline - time.monotonic()) > 0:
+            if _backend_reachable(client, timeout=min(1.0, remaining)):
+                return True
+            time.sleep(0.25)
+        return False
 
 
 def format_label(value: str) -> str:
@@ -353,7 +421,9 @@ def _workspace(client: httpx.Client) -> None:
 def main() -> None:
     st.set_page_config(page_title="Return Lens · Analyst Triage Queue", layout="wide")
     st.title("Analyst Triage Queue")
-    with httpx.Client(base_url=os.getenv("RETURN_LENS_API_URL", API_URL), timeout=5.0) as client:
+    api_url = os.getenv("RETURN_LENS_API_URL", API_URL)
+    _ensure_embedded_backend(api_url)
+    with httpx.Client(base_url=api_url, timeout=30.0) as client:
         try:
             _workspace(client)
         except (httpx.HTTPError, ValidationError) as error:
