@@ -1,0 +1,17 @@
+.git
+.venv
+.pytest_cache
+**/__pycache__
+**/*.py[cod]
+data/
+artifacts/
+storage/
+benchmarks/
+**/*.db
+**/*.db-*
+**/*.sqlite*
+**/.env*
+**/*.tmp
+**/*.temp
+**/*.swp
+**/*~

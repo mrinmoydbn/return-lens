@@ -66,6 +66,43 @@ Both projections use the mean Gemini cost and latency from the 16 naturally esca
 
 The added prompt context increased estimated hybrid token cost by about $0.048 per 1,000 claims, from $0.2329 to $0.2808.
 
+## Performance & Cost Profile
+
+Run `python scripts/benchmark.py` from the repository root with the dependencies installed, or add `--smoke` for a quick check. The script prints JSON and trains with seed 42 in a temporary directory. This run used Windows x64 and Python 3.14.6, with 30 warmed, serial samples per operation.
+
+| Offline operation | p50 ms | p95 ms | Requests/s | Peak Python MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Stage 1 scoring across the three presets | 60.02 | 83.82 | 16.01 | 0.297 |
+| Full triage, auto-approval | 88.26 | 103.87 | 11.25 | 0.296 |
+| Full triage, mock ring review | 81.58 | 101.38 | 11.84 | 0.308 |
+| Full triage, mock anomaly review | 84.39 | 101.44 | 11.64 | 0.298 |
+
+Stage 1 includes SQLite feature lookup and TreeSHAP. Full triage includes the audit write and, for escalations, the mock investigator and guardrail. Setup and HTTP transport are outside the timings. A separate `tracemalloc` pass measures Python allocations and excludes total process memory.
+
+| Gemini projection for the equally weighted demo presets | Result |
+| --- | ---: |
+| Actual offline provider requests / cost | 0 / $0.00 |
+| Estimated input / output tokens per routed claim | 1,761.5 / 108.5 |
+| Estimated API cost per 1,000 claims, gated / all sent to Gemini | $0.5331 / $0.7952 |
+| Estimated gate savings per 1,000 claims | $0.2620 |
+
+The gate bypassed one of the three presets. The projection uses four UTF-8 bytes per token for prompts, system instructions, response schema, and mock replies. It excludes thinking tokens, protocol overhead, and retries. The standard paid-tier assumption is $0.30 per million input tokens and $2.50 per million output tokens. [Gemini 3.5 Flash-Lite pricing](https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite)
+
+## Docker Quickstart
+
+With Docker Compose installed, run these commands from the repository root.
+
+```sh
+docker compose config
+docker compose up --build
+```
+
+Open the console on port 8501 and the FastAPI guide on port 8000. The image builds the synthetic warehouse and Stage 1 models, then runs as a non-root user with the mock investigator. Compose waits for API readiness before starting Streamlit and keeps audit records in the `case-storage` volume. [Console](http://127.0.0.1:8501) · [API guide](http://127.0.0.1:8000/docs)
+
+The Dockerfile was parsed and the Compose YAML was validated against the Compose Specification schema. Docker Desktop and the CLI were absent on the Windows verification machine, so image build and container startup remain unverified. [Compose schema](https://github.com/compose-spec/compose-spec/blob/main/schema/compose-spec.json)
+
+See the verified edge cases and planned mitigations in the [failure-mode analysis](FAILURE_MODES.md).
+
 ## Run on Windows
 
 Use 64-bit Python 3.11 or later. The benchmark and test suite were verified on Windows x64 with Python 3.14.6. Run these commands from the repository root.
@@ -77,7 +114,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe eval/run_eval.py --output (Join-Path $env:TEMP 'return-lens-offline.md')
 ```
 
-The offline suite passes 68 tests. The offline benchmark command writes a separate mock report. For a live run, create `.env` with the first command, then set `GEMINI_API_KEY` in that file before running the second command. The live command writes `eval/results.md` by default.
+The offline evaluation command writes a separate mock report. For a live run, create `.env` with the first command, then set `GEMINI_API_KEY` in that file before running the second command. The live command writes `eval/results.md` by default.
 
 ```powershell
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
